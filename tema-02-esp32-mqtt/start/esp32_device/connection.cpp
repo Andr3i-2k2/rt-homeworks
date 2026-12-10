@@ -128,6 +128,8 @@ bool mqtt_publish(const char* kind, const char* text) {
     }
     char topic[80];
     make_topic(topic, sizeof(topic), kind);
+ Serial.println("g_client "+g_client);
+
     // lungime 0: clientul folosește strlen(text); QoS 1, fără retain.
     // Dacă placa nu este conectată încă, mesajul așteaptă în clientul MQTT.
     int id = esp_mqtt_client_publish(g_client, topic, text, 0, 1, 0);

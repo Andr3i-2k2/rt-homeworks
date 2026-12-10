@@ -1,107 +1,628 @@
-// Device-ul IoT din tema 01, de data aceasta pe un ESP32-C3 Super Mini.
-//
-// Aceeași logică și același protocol ca device-simulator din tema 01, cu trei
-// taskuri FreeRTOS în loc de trei thread-uri Java:
-//
-//   task periodic --(coada de alarme)--> task sporadic
-//        |                                     |
-//        +---- telemetry ---> MQTT <--- alarm -+
-//                              |
-//                          commands --> command_received() --(coada de comenzi)--> task aperiodic ---> status
-//
-// Gata implementate (nu trebuie modificate):
-//   config.h         setările: Wi-Fi, broker, STUDENT, valorile inițiale; DEVICE_ID
-//                    se citește din adresa MAC a plăcii
-//   connection.h/cpp Wi-Fi, ora exactă (SNTP), clientul MQTT, mqtt_publish(), epoch_ms()
-//
-// Așa cum este, schița se conectează la Wi-Fi și la broker și afișează pe
-// Serial comenzile primite. Taskurile le scrieți voi: TODO 0 ... TODO 3.
-// Exemplele de pornire sunt în laboratorul 0 din rt-labs-esp32c3; vezi
-// exemple/README.md din folderul temei.
-//
-// Placa: ESP32C3 Dev Module, USB CDC On Boot: Enabled. Serial Monitor: 115200 baud.
+
+#include <Arduino.h>
+#include <math.h>
+#include <stdlib.h>
+#include <string.h>
+#include <stdio.h>
 
 #include "config.h"
 #include "connection.h"
 
-// Temperatura cipului, în °C, de la senzorul intern al ESP32-C3.
-// Este temperatura siliciului, nu a camerei: imediat după pornirea Wi-Fi-ului
-// poate fi în jur de 50 °C, apoi scade în câteva minute spre 35-40 °C.
-// Rezoluția este de aproximativ 1 °C. Ca să provocați alarme, puneți pragul
-// cu SET_THRESHOLD cu un grad sub valoarea citită.
+// ----------------------------------------------------
+// CONFIGURARE COZI
+// ----------------------------------------------------
+
+#define ALARM_QUEUE_LENGTH   10
+#define COMMAND_QUEUE_LENGTH 10
+
+// COMMAND_MAX_LEN trebuie definit și în connection.h,
+// deoarece este folosit și de connection.cpp.
+
+struct AlarmEvent {
+    float temperature;
+    float threshold;
+};
+
+struct CommandMessage {
+    char text[COMMAND_MAX_LEN];
+};
+
+// ----------------------------------------------------
+// VARIABILE GLOBALE
+// ----------------------------------------------------
+
+QueueHandle_t alarmQueue = nullptr;
+QueueHandle_t commandQueue = nullptr;
+
+volatile uint32_t periodMs = PERIOD_MS_INITIAL;
+volatile float threshold = THRESHOLD_INITIAL;
+volatile uint32_t minIntervalMs = MIN_INTERARRIVAL_MS;
+
+// ----------------------------------------------------
+// CITIRE TEMPERATURĂ
+// ----------------------------------------------------
+
 float read_temperature(void) {
     return temperatureRead();
 }
 
-// TODO 1: TASK PERIODIC, cu perioada T (inițial PERIOD_MS_INITIAL).
-//   Fiecare job:
-//   - citește temperatura: read_temperature()
-//   - publică telemetria: mqtt_publish("telemetry", "deviceId;timestamp;temperatura")
-//     (timestamp = epoch_ms(), tipărit cu %lld; temperatura cu "%.2f")
-//   - dacă temperatura depășește pragul (inițial THRESHOLD_INITIAL), pune
-//     un eveniment în coada de alarme, fără să se blocheze (timeout 0).
-//     Taskul periodic NU tratează alarma: o tratează taskul sporadic.
-//   Eliberările respectă grila r_k = r_0 + kT: folosiți așteptare absolută
-//   (xTaskDelayUntil), nu relativă (delay, vTaskDelay), ca să nu apară derivă.
-//   Perioada și pragul se schimbă prin comenzi (taskul aperiodic), deci sunt
-//   variabile globale volatile, citite la fiecare job.
+// ----------------------------------------------------
+// TASK 1 - PERIODIC
+// Citește temperatura și publică telemetria.
+// Dacă temperatura depășește pragul, trimite un eveniment
+// în coada de alarme.
+// ----------------------------------------------------
 
-// TODO 2: TASK SPORADIC, tratează alarmele de temperatură.
-//   - așteaptă un eveniment din coada de alarme
-//   - dacă de la ultima alarmă publicată au trecut mai puțin de
-//     MIN_INTERARRIVAL_MS, respinge evenimentul (afișați un mesaj pe Serial)
-//   - altfel publică: mqtt_publish("alarm", "deviceId;timestamp;temperatura;prag")
-//   Pentru intervale folosiți un timp monoton, millis(), nu epoch_ms().
+void periodic_task(void *parameter) {
 
-// TODO 3: TASK APERIODIC, execută comenzile primite de la business service.
-//   Comenzile ajung în command_received() (mai jos), care le pune în coada de
-//   comenzi; fiecare comandă eliberează un job al taskului:
-//     SET_INTERVAL <ms>       schimbă perioada T a taskului periodic
-//     SET_THRESHOLD <valoare> schimbă pragul de alarmă
-//     RESET                   readuce perioada și pragul la valorile inițiale
-//     STATUS                  raportează perioada și pragul curente
-//   După fiecare comandă publică o confirmare:
-//     mqtt_publish("status", "deviceId;timestamp;OK SET_INTERVAL 1000")
-//   O comandă necunoscută sau un parametru invalid nu oprește taskul: se
-//   publică "ERROR <motiv>".
+    TickType_t lastWakeTime = xTaskGetTickCount();
 
-// Apelată de clientul MQTT pentru fiecare comandă primită (vezi connection.h).
-void command_received(const char* text) {
-    Serial.printf("[mqtt] comandă primită: %s\n", text);
-    // TODO 3: puneți comanda în coada de comenzi, fără să vă blocați
-    //   (timeout 0). text este valid doar în timpul acestui apel: elementul
-    //   cozii trebuie să conțină textul însuși (de exemplu un struct cu
-    //   char text[COMMAND_MAX_LEN]), nu un pointer.
+    while (true) {
+
+        uint32_t currentPeriod = periodMs;
+        float currentThreshold = threshold;
+
+        // Citire temperatură
+        float temperature = read_temperature();
+
+        // Timestamp UTC
+        long long timestamp = (long long)epoch_ms();
+
+        // Construire mesaj telemetrie
+        char message[128];
+
+        snprintf(
+            message,
+            sizeof(message),
+            "%s;%lld;%.2f",
+            DEVICE_ID,
+            timestamp,
+            temperature
+        );
+
+        // Publicare MQTT
+        mqtt_publish("telemetry", message);
+
+        Serial.printf(
+            "[PERIODIC] Temperatura: %.2f C | Prag: %.2f C\n",
+            temperature,
+            currentThreshold
+        );
+
+        // Verificare prag temperatură
+        if (temperature > currentThreshold) {
+
+            AlarmEvent event;
+
+            event.temperature = temperature;
+            event.threshold = currentThreshold;
+
+            // Trimitere non-blocking în coada de alarme
+            if (xQueueSend(alarmQueue, &event, 0) != pdTRUE) {
+
+                Serial.println(
+                    "[PERIODIC] Eroare: coada de alarme este plina!"
+                );
+            }
+        }
+
+        // Programare periodică absolută
+        TickType_t interval = pdMS_TO_TICKS(currentPeriod);
+
+        if (interval == 0) {
+            interval = 1;
+        }
+
+        xTaskDelayUntil(&lastWakeTime, interval);
+    }
 }
 
+// ----------------------------------------------------
+// TASK 2 - SPORADIC
+// Primește evenimente din coada de alarme.
+// Publică alarma doar dacă a trecut intervalul minim
+// dintre două alarme publicate.
+// ----------------------------------------------------
+
+void sporadic_task(void *parameter) {
+
+    AlarmEvent event;
+
+    uint32_t lastAlarmTime = 0;
+    bool hasPublishedAlarm = false;
+
+    while (true) {
+
+        // Așteaptă un eveniment
+        if (xQueueReceive(alarmQueue, &event, portMAX_DELAY) == pdTRUE) {
+
+            uint32_t currentTime = millis();
+            uint32_t currentMinInterval = minIntervalMs;
+
+            // Verificare interval minim
+            if (
+                hasPublishedAlarm &&
+                (uint32_t)(currentTime - lastAlarmTime)
+                    < currentMinInterval
+            ) {
+
+                Serial.println(
+                    "[SPORADIC] Alarma ignorata: interval minim nerespectat."
+                );
+
+                continue;
+            }
+
+            // Construire mesaj alarmă
+            char message[160];
+
+            long long timestamp = (long long)epoch_ms();
+
+            snprintf(
+                message,
+                sizeof(message),
+                "%s;%lld;%.2f;%.2f",
+                DEVICE_ID,
+                timestamp,
+                event.temperature,
+                event.threshold
+            );
+
+            // Publicare alarmă
+            if (mqtt_publish("alarm", message)) {
+
+                lastAlarmTime = currentTime;
+                hasPublishedAlarm = true;
+
+                Serial.printf(
+                    "[SPORADIC] Alarma publicata! Temperatura: %.2f C\n",
+                    event.temperature
+                );
+            }
+            else {
+
+                Serial.println(
+                    "[SPORADIC] Eroare la publicarea alarmei."
+                );
+            }
+        }
+    }
+}
+
+// ----------------------------------------------------
+// TASK 3 - APERIODIC
+// Primește și procesează comenzile MQTT.
+// ----------------------------------------------------
+
+void aperiodic_task(void *parameter) {
+
+    CommandMessage command;
+
+    while (true) {
+
+        // Așteaptă o comandă
+        if (xQueueReceive(commandQueue, &command, portMAX_DELAY) == pdTRUE) {
+
+            char input[COMMAND_MAX_LEN];
+
+            strncpy(
+                input,
+                command.text,
+                sizeof(input) - 1
+            );
+
+            input[sizeof(input) - 1] = '\0';
+
+            char response[160] = "OK";
+
+            char *saveptr = nullptr;
+
+            char *cmd = strtok_r(
+                input,
+                " \t\r\n",
+                &saveptr
+            );
+
+            char *arg = strtok_r(
+                nullptr,
+                " \t\r\n",
+                &saveptr
+            );
+
+            char *extra = strtok_r(
+                nullptr,
+                " \t\r\n",
+                &saveptr
+            );
+
+            // ------------------------------------------------
+            // SET_INTERVAL <ms>
+            // ------------------------------------------------
+
+            if (cmd != nullptr && strcmp(cmd, "SET_INTERVAL") == 0) {
+
+                if (arg == nullptr || extra != nullptr) {
+
+                    snprintf(
+                        response,
+                        sizeof(response),
+                        "ERROR SET_INTERVAL necesita un singur argument"
+                    );
+                }
+                else {
+
+                    char *endptr;
+                    unsigned long value = strtoul(arg, &endptr, 10);
+
+                    if (
+                        endptr == arg ||
+                        *endptr != '\0' ||
+                        value == 0 ||
+                        value > UINT32_MAX
+                    ) {
+
+                        snprintf(
+                            response,
+                            sizeof(response),
+                            "ERROR Interval invalid"
+                        );
+                    }
+                    else {
+
+                        periodMs = (uint32_t)value;
+
+                        snprintf(
+                            response,
+                            sizeof(response),
+                            "OK SET_INTERVAL periodMs=%lu",
+                            (unsigned long)periodMs
+                        );
+                    }
+                }
+            }
+
+            // ------------------------------------------------
+            // SET_THRESHOLD <valoare>
+            // ------------------------------------------------
+
+            else if (
+                cmd != nullptr &&
+                strcmp(cmd, "SET_THRESHOLD") == 0
+            ) {
+
+                if (arg == nullptr || extra != nullptr) {
+
+                    snprintf(
+                        response,
+                        sizeof(response),
+                        "ERROR SET_THRESHOLD necesita un singur argument"
+                    );
+                }
+                else {
+
+                    char *endptr;
+
+                    float value = strtof(arg, &endptr);
+
+                    if (
+                        endptr == arg ||
+                        *endptr != '\0' ||
+                        !isfinite(value)
+                    ) {
+
+                        snprintf(
+                            response,
+                            sizeof(response),
+                            "ERROR Prag invalid"
+                        );
+                    }
+                    else {
+
+                        threshold = value;
+
+                        snprintf(
+                            response,
+                            sizeof(response),
+                            "OK SET_THRESHOLD threshold=%.2f",
+                            (double)threshold
+                        );
+                    }
+                }
+            }
+
+            // ------------------------------------------------
+            // SET_MIN_INTERVAL <ms>
+            // ------------------------------------------------
+
+            else if (
+                cmd != nullptr &&
+                strcmp(cmd, "SET_MIN_INTERVAL") == 0
+            ) {
+
+                if (arg == nullptr || extra != nullptr) {
+
+                    snprintf(
+                        response,
+                        sizeof(response),
+                        "ERROR SET_MIN_INTERVAL necesita un singur argument"
+                    );
+                }
+                else {
+
+                    char *endptr;
+
+                    unsigned long value = strtoul(
+                        arg,
+                        &endptr,
+                        10
+                    );
+
+                    if (
+                        endptr == arg ||
+                        *endptr != '\0' ||
+                        value > UINT32_MAX
+                    ) {
+
+                        snprintf(
+                            response,
+                            sizeof(response),
+                            "ERROR Interval minim invalid"
+                        );
+                    }
+                    else {
+
+                        minIntervalMs = (uint32_t)value;
+
+                        snprintf(
+                            response,
+                            sizeof(response),
+                            "OK SET_MIN_INTERVAL minIntervalMs=%lu",
+                            (unsigned long)minIntervalMs
+                        );
+                    }
+                }
+            }
+
+            // ------------------------------------------------
+            // RESET
+            // ------------------------------------------------
+
+            else if (cmd != nullptr && strcmp(cmd, "RESET") == 0) {
+
+                if (arg != nullptr) {
+
+                    snprintf(
+                        response,
+                        sizeof(response),
+                        "ERROR RESET nu accepta argumente"
+                    );
+                }
+                else {
+
+                    periodMs = PERIOD_MS_INITIAL;
+                    threshold = THRESHOLD_INITIAL;
+                    minIntervalMs = MIN_INTERARRIVAL_MS;
+
+                    snprintf(
+                        response,
+                        sizeof(response),
+                        "OK RESET periodMs=%lu threshold=%.2f minIntervalMs=%lu",
+                        (unsigned long)periodMs,
+                        (double)threshold,
+                        (unsigned long)minIntervalMs
+                    );
+                }
+            }
+
+            // ------------------------------------------------
+            // STATUS
+            // ------------------------------------------------
+
+            else if (cmd != nullptr && strcmp(cmd, "STATUS") == 0) {
+
+                if (arg != nullptr) {
+
+                    snprintf(
+                        response,
+                        sizeof(response),
+                        "ERROR STATUS nu accepta argumente"
+                    );
+                }
+                else {
+
+                    snprintf(
+                        response,
+                        sizeof(response),
+                        "OK STATUS periodMs=%lu threshold=%.2f minIntervalMs=%lu",
+                        (unsigned long)periodMs,
+                        (double)threshold,
+                        (unsigned long)minIntervalMs
+                    );
+                }
+            }
+
+            // ------------------------------------------------
+            // COMANDA NECUNOSCUTA
+            // ------------------------------------------------
+
+            else {
+
+                snprintf(
+                    response,
+                    sizeof(response),
+                    "ERROR Comanda necunoscuta"
+                );
+            }
+
+            // ------------------------------------------------
+            // PUBLICARE RASPUNS STATUS
+            // ------------------------------------------------
+
+            char statusMessage[256];
+
+            long long timestamp = (long long)epoch_ms();
+
+            snprintf(
+                statusMessage,
+                sizeof(statusMessage),
+                "%s;%lld;%s",
+                DEVICE_ID,
+                timestamp,
+                response
+            );
+
+            mqtt_publish("status", statusMessage);
+
+            Serial.printf(
+                "[APERIODIC] Comanda: %s | Raspuns: %s\n",
+                command.text,
+                response
+            );
+        }
+    }
+}
+
+// ----------------------------------------------------
+// CALLBACK MQTT
+// Este apelat din connection.cpp.
+// Copiază mesajul în coadă, fără să păstreze pointerul
+// primit de la callback.
+// ----------------------------------------------------
+
+void command_received(const char *text) {
+
+    if (text == nullptr || commandQueue == nullptr) {
+        return;
+    }
+
+    Serial.printf(
+        "[MQTT] Comanda primita: %s\n",
+        text
+    );
+
+    CommandMessage command;
+
+    strncpy(
+        command.text,
+        text,
+        COMMAND_MAX_LEN - 1
+    );
+
+    command.text[COMMAND_MAX_LEN - 1] = '\0';
+
+    // Trimitere non-blocking în coada de comenzi
+    if (xQueueSend(commandQueue, &command, 0) != pdTRUE) {
+
+        Serial.println(
+            "[MQTT] Eroare: coada de comenzi este plina!"
+        );
+    }
+}
+
+// ----------------------------------------------------
+// SETUP
+// ----------------------------------------------------
+
 void setup() {
+
     Serial.begin(115200);
-    // Fără așteptare la scriere: cu placa la USB, dar fără Serial Monitor deschis,
-    // fiecare Serial.printf() ar aștepta până la 2 s să fie citit și ar întârzia
-    // taskul care scrie. Așa, textul pe care nu-l citește nimeni se pierde.
-    Serial.setTxTimeoutMs(0);
-    uint32_t t = millis();
-    while (!Serial && millis() - t < 3000) delay(10);  // așteptăm Serial Monitor, cel mult 3 s
-    delay(200);
+
+    delay(1000);
+
     Serial.println();
-    Serial.printf("=== tema 02: STUDENT %s, DEVICE_ID %s ===\n", STUDENT, DEVICE_ID);
+    Serial.println("================================");
+    Serial.println(" SSATR IoT - ESP32");
+    Serial.println("================================");
 
+    // Creare coada alarme
+    alarmQueue = xQueueCreate(
+        ALARM_QUEUE_LENGTH,
+        sizeof(AlarmEvent)
+    );
+
+    // Creare coada comenzi
+    commandQueue = xQueueCreate(
+        COMMAND_QUEUE_LENGTH,
+        sizeof(CommandMessage)
+    );
+
+    // Verificare cozi
+    if (alarmQueue == nullptr || commandQueue == nullptr) {
+
+        Serial.println(
+            "[SETUP] Eroare la crearea cozilor FreeRTOS!"
+        );
+
+        while (true) {
+            delay(1000);
+        }
+    }
+
+    Serial.println("[SETUP] Cozile FreeRTOS au fost create.");
+
+    // Conectare Wi-Fi, sincronizare timp și pornire MQTT
     wifi_connect();
-    time_sync();
 
-    // TODO 0 (a): creați cele două cozi (xQueueCreate): coada de alarme și
-    //   coada de comenzi. Înainte de mqtt_start(): de acolo încolo pot sosi
-    //   comenzi, iar command_received() le pune în coada de comenzi.
+    time_sync();
 
     mqtt_start();
 
-    // TODO 0 (b): porniți cele trei taskuri (xTaskCreate). După mqtt_start(),
-    //   ca primele mesaje publicate să nu se piardă. Alegeți prioritățile
-    //   între 2 și 19: peste loopTask (1), sub taskurile sistemului pentru
-    //   evenimente și Wi-Fi (20, 23). Stiva, în octeți: cel puțin 4096.
+    Serial.println("[SETUP] Conexiunea MQTT a fost initializata.");
+
+    // Pornire task periodic
+    BaseType_t result1 = xTaskCreate(
+        periodic_task,
+        "PeriodicTask",
+        4096,
+        nullptr,
+        3,
+        nullptr
+    );
+
+    // Pornire task sporadic
+    BaseType_t result2 = xTaskCreate(
+        sporadic_task,
+        "SporadicTask",
+        4096,
+        nullptr,
+        3,
+        nullptr
+    );
+
+    // Pornire task aperiodic
+    BaseType_t result3 = xTaskCreate(
+        aperiodic_task,
+        "AperiodicTask",
+        4096,
+        nullptr,
+        3,
+        nullptr
+    );
+
+    if (
+        result1 != pdPASS ||
+        result2 != pdPASS ||
+        result3 != pdPASS
+    ) {
+
+        Serial.println(
+            "[SETUP] Eroare la pornirea task-urilor!"
+        );
+
+        while (true) {
+            delay(1000);
+        }
+    }
+
+    Serial.println("[SETUP] Toate task-urile au fost pornite.");
 }
 
+// ----------------------------------------------------
+// LOOP
+// Logica aplicației rulează în task-urile FreeRTOS.
+// ----------------------------------------------------
+
 void loop() {
-    // Totul se face în taskuri: loop() nu are nimic de făcut.
-    delay(1000);
+
+    vTaskDelay(pdMS_TO_TICKS(1000));
 }
